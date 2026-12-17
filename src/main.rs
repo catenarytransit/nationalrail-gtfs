@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Cursor, Read};
+use time::Date;
 use zip::ZipArchive;
 
 // --- Configuration ---
@@ -123,12 +124,138 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Window {
+    start: Date,
+    end: Date,
+    days: [u8; 7],
+}
+
+fn cif_date(s: &str) -> Result<Date> {
+    anyhow::ensure!(s.len() == 6 && s.bytes().all(|c| c.is_ascii_digit()), "invalid CIF date {s}");
+    Ok(Date::from_calendar_date(
+        2000 + s[..2].parse::<i32>()?,
+        time::Month::try_from(s[2..4].parse::<u8>()?)?,
+        s[4..].parse()?,
+    )?)
+}
+
+fn ymd(date: Date) -> String {
+    format!("{:04}{:02}{:02}", date.year(), date.month() as u8, date.day())
+}
+
+impl Window {
+    fn dates(self) -> impl Iterator<Item = Date> {
+        (self.start.to_julian_day()..=self.end.to_julian_day())
+            .map(|d| Date::from_julian_day(d).unwrap())
+            .filter(move |d| self.days[d.weekday().number_days_from_monday() as usize] == b'1')
+    }
+}
+
+struct Schedule {
+    id: String,
+    windows: Vec<Window>,
+}
+
+#[derive(Default)]
+struct Schedules {
+    // Exact keys decide equality. The fingerprint only names the output row.
+    index: HashMap<Vec<u8>, usize>,
+    rows: Vec<Schedule>,
+    ids: HashSet<String>,
+}
+
+impl Schedules {
+    fn register(&mut self, trip: &TripState, route: &str) -> Result<Option<String>> {
+        // Stop IDs and normalized times are in sequence order. No service dates
+        // or STP indicators participate in the passenger-visible schedule.
+        let mut key = serde_json::to_vec(&(
+            &trip.uid, route, &trip.dest_name, &trip.train_identity,
+        ))?;
+        for stop in &trip.stops {
+            key.push(0);
+            key.extend_from_slice(stop.stop_id.as_bytes());
+            key.push(0);
+            key.extend_from_slice(stop.arrival_time.as_bytes());
+            key.push(0);
+            key.extend_from_slice(stop.departure_time.as_bytes());
+        }
+        if let Some(&idx) = self.index.get(&key) {
+            self.rows[idx].windows.push(trip.calendar);
+            return Ok(None);
+        }
+
+        // Fixed FNV-1a keeps IDs independent of input order and Rust hash seeds.
+        let hash = key.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+        let id = format!("{}_{hash:016x}", trip.uid);
+        anyhow::ensure!(self.ids.insert(id.clone()), "trip ID collision: {id}");
+        self.index.insert(key, self.rows.len());
+        self.rows.push(Schedule { id: id.clone(), windows: vec![trip.calendar] });
+        Ok(Some(id))
+    }
+
+    fn write<W: std::io::Write>(self, cal: &mut Writer<W>, exceptions: &mut Writer<W>) -> Result<()> {
+        let input: usize = self.rows.iter().map(|s| s.windows.len()).sum();
+        println!("CIF schedules: {input}, unique trips: {}, merged: {}", self.rows.len(), input - self.rows.len());
+        exceptions.write_record(["service_id", "date", "exception_type"])?;
+        drop(self.index);
+        drop(self.ids);
+        for row in self.rows {
+            // Expand only one schedule at a time, including overlapping windows.
+            let mut dates: Vec<_> = row.windows.into_iter().flat_map(Window::dates).collect();
+            dates.sort_unstable();
+            dates.dedup();
+            let start = dates[0];
+            let end = *dates.last().unwrap();
+            let mut active = [0; 7];
+            let mut total = [0; 7];
+            let span = Window { start, end, days: *b"1111111" };
+            let weekday = |d: Date| d.weekday().number_days_from_monday() as usize;
+            for &d in &dates {
+                active[weekday(d)] += 1;
+            }
+            for d in span.dates() {
+                total[weekday(d)] += 1;
+            }
+            // Choose each weekly flag to minimize additions and removals.
+            let mut flags = [0u8; 7];
+            for i in 0..7 {
+                flags[i] = u8::from(active[i] > 0 && 2 * active[i] >= total[i]);
+            }
+            let mut actual = dates.into_iter().peekable();
+            for d in span.dates() {
+                let runs = actual.next_if_eq(&d).is_some();
+                if runs != (flags[weekday(d)] == 1) {
+                    exceptions.write_record([
+                        row.id.as_str(),
+                        &ymd(d),
+                        if runs { "1" } else { "2" },
+                    ])?;
+                }
+            }
+            cal.serialize(Calendar {
+                service_id: row.id,
+                monday: flags[0],
+                tuesday: flags[1],
+                wednesday: flags[2],
+                thursday: flags[3],
+                friday: flags[4],
+                saturday: flags[5],
+                sunday: flags[6],
+                start_date: ymd(start),
+                end_date: ymd(end),
+            })?;
+        }
+        Ok(())
+    }
+}
+
 struct TripState {
     mode: Mode,
-    calendar: Calendar,
+    calendar: Window,
     uid: String,
-    date_start: String,
-    stp_ind: String,
     atoc_code: String,
     train_identity: String,
     origin_name: String,
@@ -251,6 +378,8 @@ fn main() -> Result<()> {
     let mut agencies: HashSet<Agency> = HashSet::new();
     let mut routes: HashMap<String, Route> = HashMap::new();
 
+    let mut schedules = Schedules::default();
+    let mut exceptions = Writer::from_path(format!("{}/calendar_dates.txt", output_dir))?;
     // 4b. Process Timetable (MCA)
     for i in 0..tt_archive.len() {
         let mut file = tt_archive.by_index(i)?;
@@ -260,7 +389,7 @@ fn main() -> Result<()> {
                 &mut file,
                 &mut trips_writer,
                 &mut st_writer,
-                &mut cal_writer,
+                &mut schedules,
                 &mut assoc_writer,
                 &tiploc_map,
                 &mut agencies,
@@ -269,6 +398,10 @@ fn main() -> Result<()> {
             )?;
         }
     }
+
+    schedules.write(&mut cal_writer, &mut exceptions)?;
+    exceptions.flush()?;
+    cal_writer.flush()?;
 
     // Write aggregated Agencies and Routes
     for agency in agencies {
@@ -382,7 +515,7 @@ fn parse_mca<R: Read, W: std::io::Write>(
     reader: &mut R,
     trips_w: &mut Writer<W>,
     st_w: &mut Writer<W>,
-    cal_w: &mut Writer<W>,
+    schedules: &mut Schedules,
     assoc_w: &mut Writer<W>,
     tiploc_map: &HashMap<String, ParsedStation>,
     agencies_set: &mut HashSet<Agency>,
@@ -415,26 +548,19 @@ fn parse_mca<R: Read, W: std::io::Write>(
                     continue;
                 }
 
-                let service_id = format!("{}_{}_{}", uid, d_start, stp);
-                let d_vec: Vec<u8> = days.chars().map(|c| if c == '1' { 1 } else { 0 }).collect();
-                let calendar = Calendar {
-                    service_id,
-                    monday: *d_vec.get(0).unwrap_or(&0),
-                    tuesday: *d_vec.get(1).unwrap_or(&0),
-                    wednesday: *d_vec.get(2).unwrap_or(&0),
-                    thursday: *d_vec.get(3).unwrap_or(&0),
-                    friday: *d_vec.get(4).unwrap_or(&0),
-                    saturday: *d_vec.get(5).unwrap_or(&0),
-                    sunday: *d_vec.get(6).unwrap_or(&0),
-                    start_date: format!("20{}", d_start),
-                    end_date: format!("20{}", d_end),
+                let calendar = Window {
+                    start: cif_date(d_start)?,
+                    end: cif_date(d_end)?,
+                    days: days.as_bytes().try_into()?,
                 };
+                if calendar.dates().next().is_none() {
+                    current_trip = None;
+                    continue;
+                }
                 current_trip = Some(TripState {
                     mode: Mode::from_bs(&line),
                     calendar,
-                    uid: uid.clone(),
-                    date_start: d_start.to_string(),
-                    stp_ind: stp.to_string(),
+                    uid,
                     atoc_code: "NR".to_string(),
                     train_identity: train_id,
                     origin_name: String::new(),
@@ -462,7 +588,7 @@ fn parse_mca<R: Read, W: std::io::Write>(
                     if let Some(station) = tiploc_map.get(tiploc) {
                         trip.origin_name = station.name.clone();
                         trip.stops.push(StopTime {
-                            trip_id: format!("{}_{}_{}", trip.uid, trip.date_start, trip.stp_ind),
+                            trip_id: String::new(),
                             arrival_time: dep_sched.clone(),
                             departure_time: dep_sched,
                             stop_id: tiploc.to_string(),
@@ -488,7 +614,7 @@ fn parse_mca<R: Read, W: std::io::Write>(
 
                     if tiploc_map.contains_key(tiploc) {
                         trip.stops.push(StopTime {
-                            trip_id: format!("{}_{}_{}", trip.uid, trip.date_start, trip.stp_ind),
+                            trip_id: String::new(),
                             arrival_time: arr_sched,
                             departure_time: dep_sched,
                             stop_id: tiploc.to_string(),
@@ -511,11 +637,9 @@ fn parse_mca<R: Read, W: std::io::Write>(
                         if trip.origin_name.is_empty() {
                             trip.origin_name = tiploc_map[&trip.stops[0].stop_id].name.clone();
                         }
-                        cal_w.serialize(&trip.calendar)?;
-                        counts[trip.mode as usize] += 1;
                         trip.dest_name = station.name.clone();
                         trip.stops.push(StopTime {
-                            trip_id: format!("{}_{}_{}", trip.uid, trip.date_start, trip.stp_ind),
+                            trip_id: String::new(),
                             arrival_time: arr_sched.clone(),
                             departure_time: arr_sched,
                             stop_id: tiploc.to_string(),
@@ -602,18 +726,20 @@ fn parse_mca<R: Read, W: std::io::Write>(
                             route_text_color,
                         });
 
+                        let Some(id) = schedules.register(trip, &route_id)? else {
+                            continue;
+                        };
+                        counts[trip.mode as usize] += 1;
                         trips_w.serialize(Trip {
-                            route_id: route_id,
-                            service_id: format!(
-                                "{}_{}_{}",
-                                trip.uid, trip.date_start, trip.stp_ind
-                            ),
-                            trip_id: format!("{}_{}_{}", trip.uid, trip.date_start, trip.stp_ind),
+                            route_id,
+                            service_id: id.clone(),
+                            trip_id: id.clone(),
                             trip_headsign: trip.dest_name.clone(),
                             trip_short_name: trip.train_identity.clone(),
                         })?;
 
-                        for stop in &trip.stops {
+                        for stop in &mut trip.stops {
+                            stop.trip_id.clone_from(&id);
                             st_w.serialize(stop)?;
                         }
                     }
@@ -881,18 +1007,20 @@ mod tests {
         let mut routes = HashMap::new();
         let mut trips = Writer::from_writer(Vec::new());
         let mut times = Writer::from_writer(Vec::new());
+        let mut schedules = Schedules::default();
         let mut calendars = Writer::from_writer(Vec::new());
         parse_mca(
             &mut input.as_bytes(),
             &mut trips,
             &mut times,
-            &mut calendars,
+            &mut schedules,
             &mut Writer::from_writer(Vec::new()),
             &stations,
             &mut HashSet::new(),
             &mut routes,
             &HashMap::new(),
         ).unwrap();
+        schedules.write(&mut calendars, &mut Writer::from_writer(Vec::new())).unwrap();
         assert_eq!(routes.len(), 3);
         assert_eq!(routes["SR_HAYMARKET_BUS"].route_type, 3);
         assert_eq!(routes["SR_HAYMARKET_FERRY"].route_type, 4);
@@ -903,6 +1031,58 @@ mod tests {
         assert_eq!(csv.lines().count(), 9);
         assert_eq!(String::from_utf8(times.into_inner().unwrap()).unwrap().lines().count(), 17);
         assert_eq!(String::from_utf8(calendars.into_inner().unwrap()).unwrap().lines().count(), 9);
+    }
+
+    #[test]
+    fn repeated_schedules_merge_across_files_and_keep_exact_dates() {
+        let mut stations = HashMap::new();
+        for id in ["ORIGIN", "DEST"] {
+            stations.insert(id.to_string(), ParsedStation {
+                tiploc: id.to_string(), name: id.to_string(), lat: 55.0, lon: -3.0,
+            });
+        }
+        let mut schedules = Schedules::default();
+        let mut trips = Writer::from_writer(Vec::new());
+        let mut times = Writer::from_writer(Vec::new());
+        let mut routes = HashMap::new();
+        let mut agencies = HashSet::new();
+        // Four Mondays out of five, plus a single Tuesday. Overlap on Dec 21.
+        for (start, end, days, arrival) in [
+            ("261214", "261221", "1000000", "0010"),
+            ("261221", "261222", "1100000", "0010"),
+            ("270104", "270111", "1000000", "0010"),
+            ("270104", "270111", "1000000", "0011"),
+            ("270104", "270111", "0000000", "0012"),
+        ] {
+            let input = format!(
+                "BSNA12345{start}{end}{days} PXX1A23\nLOORIGIN  2350 2350\nLTDEST    {arrival} {arrival}\n"
+            );
+            parse_mca(
+                &mut input.as_bytes(), &mut trips, &mut times, &mut schedules,
+                &mut Writer::from_writer(Vec::new()), &stations, &mut agencies,
+                &mut routes, &HashMap::new(),
+            ).unwrap();
+        }
+
+        let mut cal = Writer::from_writer(Vec::new());
+        let mut exceptions = Writer::from_writer(Vec::new());
+        schedules.write(&mut cal, &mut exceptions).unwrap();
+        let csv = |w: Writer<Vec<u8>>| String::from_utf8(w.into_inner().unwrap()).unwrap();
+        let trips = csv(trips);
+        assert_eq!(trips.lines().count(), 3);
+        let id = trips.lines().nth(1).unwrap().split(',').nth(1).unwrap();
+        assert!(id.starts_with("A12345_"));
+        assert!(!id.contains("_261214_"));
+        let times = csv(times);
+        assert_eq!(times.lines().count(), 5);
+        assert!(times.contains(&format!("{id},24:10:00")));
+        assert!(times.contains("24:11:00"));
+        let cal = csv(cal);
+        assert!(cal.contains(&format!("{id},1,0,0,0,0,0,0,20261214,20270111")));
+        let exceptions = csv(exceptions);
+        assert_eq!(exceptions.lines().count(), 3);
+        assert!(exceptions.contains(&format!("{id},20261222,1")));
+        assert!(exceptions.contains(&format!("{id},20261228,2")));
     }
 
     fn make_stop(sequence: u32, arrival: &str, departure: &str) -> StopTime {
