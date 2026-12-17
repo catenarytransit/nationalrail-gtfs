@@ -189,11 +189,21 @@ impl Schedules {
         let hash = key.iter().fold(0xcbf29ce484222325u64, |h, &b| {
             (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
         });
-        let id = format!("{}_{hash:016x}", trip.uid);
-        anyhow::ensure!(self.ids.insert(id.clone()), "trip ID collision: {id}");
+        let id = Self::schedule_id(&mut self.ids, &trip.uid, hash)?;
         self.index.insert(key, self.rows.len());
         self.rows.push(Schedule { id: id.clone(), windows: vec![trip.calendar] });
         Ok(Some(id))
+    }
+
+    fn schedule_id(ids: &mut HashSet<String>, uid: &str, hash: u64) -> Result<String> {
+        // Darwin indexes by UID. Only variants of the same UID compete for a suffix.
+        let short = format!("{uid}_{:08x}", hash >> 32);
+        if ids.insert(short.clone()) {
+            return Ok(short);
+        }
+        let id = format!("{uid}_{hash:016x}");
+        anyhow::ensure!(ids.insert(id.clone()), "trip ID collision: {id}");
+        Ok(id)
     }
 
     fn write<W: std::io::Write>(self, cal: &mut Writer<W>, exceptions: &mut Writer<W>) -> Result<()> {
@@ -1072,6 +1082,8 @@ mod tests {
         assert_eq!(trips.lines().count(), 3);
         let id = trips.lines().nth(1).unwrap().split(',').nth(1).unwrap();
         assert!(id.starts_with("A12345_"));
+        assert_eq!(id.len(), 15);
+        assert_eq!(trips.lines().nth(1).unwrap().split(',').nth(2), Some(id));
         assert!(!id.contains("_261214_"));
         let times = csv(times);
         assert_eq!(times.lines().count(), 5);
@@ -1083,6 +1095,15 @@ mod tests {
         assert_eq!(exceptions.lines().count(), 3);
         assert!(exceptions.contains(&format!("{id},20261222,1")));
         assert!(exceptions.contains(&format!("{id},20261228,2")));
+    }
+
+    #[test]
+    fn short_suffix_collision_uses_full_hash() {
+        let mut ids = HashSet::new();
+        let mut allocate = |hash| Schedules::schedule_id(&mut ids, "A12345", hash);
+        assert_eq!(allocate(0x1234567800000001).unwrap(), "A12345_12345678");
+        assert_eq!(allocate(0x1234567800000002).unwrap(), "A12345_1234567800000002");
+        assert!(allocate(0x1234567800000002).is_err());
     }
 
     fn make_stop(sequence: u32, arrival: &str, departure: &str) -> StopTime {
