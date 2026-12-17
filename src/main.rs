@@ -101,7 +101,31 @@ struct ParsedStation {
     lon: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Rail = 2,
+    Bus = 3,
+    Ferry = 4,
+}
+
+impl Mode {
+    fn from_bs(line: &str) -> Self {
+        // CIF Basic Schedule columns 30 (status) and 31–32 (category).
+        match line.get(29..30) {
+            Some("B" | "5") => Self::Bus,
+            Some("S" | "4") => Self::Ferry,
+            _ => match line.get(30..32) {
+                Some("BR" | "BS") => Self::Bus,
+                Some("SS") => Self::Ferry,
+                _ => Self::Rail,
+            },
+        }
+    }
+}
+
 struct TripState {
+    mode: Mode,
+    calendar: Calendar,
     uid: String,
     date_start: String,
     stp_ind: String,
@@ -296,12 +320,29 @@ fn parse_fares_toc<R: Read>(reader: &mut R, map: &mut HashMap<String, String>) -
 
 /// Parse Master Station Names
 /// Prioritizes OSM coordinates if CRS matches, otherwise falls back to OSGB36 conversion
+// Broad British Isles bounds for this domestic feed, including island services.
+fn valid_location((lat, lon): (f64, f64)) -> bool {
+    (49.8..=61.0).contains(&lat) && (-11.0..=2.1).contains(&lon)
+}
+
+fn msn_location(line: &str) -> Option<(f64, f64)> {
+    // RSPS5046 §5.13. The leading 1 and 6 encode the grid origin.
+    let east = line.get(52..57)?.parse::<u32>().ok()?.checked_sub(10000)?;
+    let north = line.get(58..63)?.parse::<u32>().ok()?.checked_sub(60000)?;
+    if east > 7000 || north > 12500 || (east, north) == (0, 0) {
+        return None;
+    }
+    let (lon, lat) = convert_osgb36_to_ll(f64::from(east * 100), f64::from(north * 100)).ok()?;
+    valid_location((lat, lon)).then_some((lat, lon))
+}
+
 fn parse_msn<R: Read>(
     reader: &mut R,
     map: &mut HashMap<String, ParsedStation>,
     osm_lookup: &HashMap<String, (f64, f64)>,
 ) -> Result<()> {
     let buf_reader = BufReader::new(reader);
+    let mut invalid = 0;
     for line in buf_reader.lines().flatten() {
         if line.starts_with('A') {
             // RSPS5046 Page 33
@@ -312,22 +353,12 @@ fn parse_msn<R: Read>(
             // CRS Code: 50-52 (0-based 49..52)
             let crs = line.get(49..52).unwrap_or("").trim().to_string();
 
-            // Easting: 53-57 (52..57)
-            let easting_str = line.get(52..57).unwrap_or("0");
-            // Northing: 59-63 (58..63)
-            let northing_str = line.get(58..63).unwrap_or("0");
-
-            let (lat, lon) = if let Some(coords) = osm_lookup.get(&crs) {
-                // 1. Priority: OSM Match via CRS
-                *coords
-            } else {
-                // 2. Fallback: OSGB36 Conversion
-                let easting = easting_str.trim().parse::<f64>().unwrap_or(0.0) * 100.0;
-                let northing = northing_str.trim().parse::<f64>().unwrap_or(0.0) * 100.0;
-                match convert_osgb36_to_ll(easting, northing) {
-                    Ok(coords) => coords,
-                    Err(_) => (0.0, 0.0),
-                }
+            let osm = osm_lookup.get(&crs).copied().filter(|&point| {
+                !crs.is_empty() && valid_location(point)
+            });
+            let Some((lat, lon)) = osm.or_else(|| msn_location(&line)) else {
+                invalid += 1;
+                continue;
             };
 
             if !tiploc.is_empty() {
@@ -343,15 +374,16 @@ fn parse_msn<R: Read>(
             }
         }
     }
+    println!("MSN stations skipped for invalid coordinates: {invalid}");
     Ok(())
 }
 
-fn parse_mca<R: Read>(
+fn parse_mca<R: Read, W: std::io::Write>(
     reader: &mut R,
-    trips_w: &mut Writer<File>,
-    st_w: &mut Writer<File>,
-    cal_w: &mut Writer<File>,
-    assoc_w: &mut Writer<File>,
+    trips_w: &mut Writer<W>,
+    st_w: &mut Writer<W>,
+    cal_w: &mut Writer<W>,
+    assoc_w: &mut Writer<W>,
     tiploc_map: &HashMap<String, ParsedStation>,
     agencies_set: &mut HashSet<Agency>,
     routes_map: &mut HashMap<String, Route>,
@@ -360,6 +392,8 @@ fn parse_mca<R: Read>(
     let buf_reader = BufReader::new(reader);
     let mut current_trip: Option<TripState> = None;
     let mut seq_counter = 0;
+    let mut counts = [0usize; 5];
+    let mut skipped = 0;
 
     for line in buf_reader.lines().flatten() {
         if line.len() < 2 {
@@ -381,20 +415,9 @@ fn parse_mca<R: Read>(
                     continue;
                 }
 
-                current_trip = Some(TripState {
-                    uid: uid.clone(),
-                    date_start: d_start.to_string(),
-                    stp_ind: stp.to_string(),
-                    atoc_code: "NR".to_string(),
-                    train_identity: train_id,
-                    origin_name: String::new(),
-                    dest_name: String::new(),
-                    stops: Vec::new(),
-                });
-
                 let service_id = format!("{}_{}_{}", uid, d_start, stp);
                 let d_vec: Vec<u8> = days.chars().map(|c| if c == '1' { 1 } else { 0 }).collect();
-                cal_w.serialize(Calendar {
+                let calendar = Calendar {
                     service_id,
                     monday: *d_vec.get(0).unwrap_or(&0),
                     tuesday: *d_vec.get(1).unwrap_or(&0),
@@ -405,7 +428,20 @@ fn parse_mca<R: Read>(
                     sunday: *d_vec.get(6).unwrap_or(&0),
                     start_date: format!("20{}", d_start),
                     end_date: format!("20{}", d_end),
-                })?;
+                };
+                current_trip = Some(TripState {
+                    mode: Mode::from_bs(&line),
+                    calendar,
+                    uid: uid.clone(),
+                    date_start: d_start.to_string(),
+                    stp_ind: stp.to_string(),
+                    atoc_code: "NR".to_string(),
+                    train_identity: train_id,
+                    origin_name: String::new(),
+                    dest_name: String::new(),
+                    stops: Vec::new(),
+                });
+
                 seq_counter = 1;
             }
             "BX" => {
@@ -467,7 +503,16 @@ fn parse_mca<R: Read>(
                     let tiploc = line.get(2..9).unwrap_or("").trim();
                     let arr_sched = format_time(line.get(10..15).unwrap_or("00000"));
 
+                    if trip.stops.is_empty() || !tiploc_map.contains_key(tiploc) {
+                        skipped += 1;
+                        continue;
+                    }
                     if let Some(station) = tiploc_map.get(tiploc) {
+                        if trip.origin_name.is_empty() {
+                            trip.origin_name = tiploc_map[&trip.stops[0].stop_id].name.clone();
+                        }
+                        cal_w.serialize(&trip.calendar)?;
+                        counts[trip.mode as usize] += 1;
                         trip.dest_name = station.name.clone();
                         trip.stops.push(StopTime {
                             trip_id: format!("{}_{}_{}", trip.uid, trip.date_start, trip.stp_ind),
@@ -494,66 +539,50 @@ fn parse_mca<R: Read>(
                         let mut route_color = "".to_string(); // Default (or undefined)
                         let mut route_text_color = "000000".to_string(); // Default Black
 
-                        if trip.atoc_code == "XR" {
-                            route_id = "XR-ELIZABETH".to_string();
-                            route_name = "Elizabeth line".to_string();
-                            route_color = "6950a1".to_string(); // TfL Purple
-                            route_text_color = "FFFFFF".to_string();
-                        }
-
-                        if trip.atoc_code == "LO" {
-                            let (name, id, color) = get_lo_line_details(&trip.stops, tiploc_map);
-                            if !name.is_empty() {
-                                route_id = id;
-                                route_name = name;
-                                route_color = color;
+                        if trip.mode == Mode::Bus {
+                            route_id.push_str("_BUS");
+                        } else if trip.mode == Mode::Ferry {
+                            route_id.push_str("_FERRY");
+                        } else {
+                            if trip.atoc_code == "XR" {
+                                route_id = "XR-ELIZABETH".to_string();
+                                route_name = "Elizabeth line".to_string();
+                                route_color = "6950a1".to_string(); // TfL Purple
                                 route_text_color = "FFFFFF".to_string();
                             }
-                        }
 
-                        if trip.atoc_code == "GW" {
-                            route_color = "0a493e".to_string();
-                            route_text_color = "FFFFFF".to_string();
-                        }
+                            if trip.atoc_code == "LO" {
+                                let (name, id, color) = get_lo_line_details(&trip.stops, tiploc_map);
+                                if !name.is_empty() {
+                                    route_id = id;
+                                    route_name = name;
+                                    route_color = color;
+                                    route_text_color = "FFFFFF".to_string();
+                                }
+                            }
 
-                        if trip.atoc_code == "GX" {
-                            route_id = "GX-GATWICK".to_string();
-                            route_name = "Gatwick Express".to_string();
-                            route_color = "DC0A1E".to_string();
-                            route_text_color = "000000".to_string();
-                        }
+                            if trip.atoc_code == "GW" {
+                                route_color = "0a493e".to_string();
+                                route_text_color = "FFFFFF".to_string();
+                            }
 
-                        if trip.atoc_code == "HX" {
-                            route_id = "HX-HEATHROW".to_string();
-                            route_name = "Heathrow Express".to_string();
-                        }
+                            if trip.atoc_code == "GX" {
+                                route_id = "GX-GATWICK".to_string();
+                                route_name = "Gatwick Express".to_string();
+                                route_color = "DC0A1E".to_string();
+                                route_text_color = "000000".to_string();
+                            }
 
-                        if trip.atoc_code == "ME" {
-                            let (name, id) = get_me_line_details(&trip.stops, tiploc_map);
-                            route_id = id;
-                            route_name = name;
-                        }
+                            if trip.atoc_code == "HX" {
+                                route_id = "HX-HEATHROW".to_string();
+                                route_name = "Heathrow Express".to_string();
+                            }
 
-                        if trip.atoc_code == "GW" {
-                            route_color = "0a493e".to_string();
-                            route_text_color = "FFFFFF".to_string();
-                        }
-                        if trip.atoc_code == "GX" {
-                            route_id = "GX-GATWICK".to_string();
-                            route_name = "Gatwick Express".to_string();
-                            route_color = "DC0A1E".to_string();
-                            route_text_color = "000000".to_string();
-                        }
-
-                        if trip.atoc_code == "HX" {
-                            route_id = "HX-HEATHROW".to_string();
-                            route_name = "Heathrow Express".to_string();
-                        }
-
-                        if trip.atoc_code == "ME" {
-                            let (name, id) = get_me_line_details(&trip.stops, tiploc_map);
-                            route_id = id;
-                            route_name = name;
+                            if trip.atoc_code == "ME" {
+                                let (name, id) = get_me_line_details(&trip.stops, tiploc_map);
+                                route_id = id;
+                                route_name = name;
+                            }
                         }
 
                         agencies_set.insert(Agency {
@@ -568,7 +597,7 @@ fn parse_mca<R: Read>(
                             agency_id: trip.atoc_code.clone(),
                             route_short_name,
                             route_long_name: route_name,
-                            route_type: 2,
+                            route_type: trip.mode as u8,
                             route_color,
                             route_text_color,
                         });
@@ -606,6 +635,10 @@ fn parse_mca<R: Read>(
             _ => {}
         }
     }
+    println!(
+        "Trips written: rail={}, bus={}, ferry={}. Skipped at terminus: {skipped}",
+        counts[2], counts[3], counts[4]
+    );
     Ok(())
 }
 
@@ -799,6 +832,78 @@ fn get_me_line_details(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn airport_fallback_and_invalid_stations() {
+        let row = |id: &str, grid: &str| {
+            format!("A    {:31}{id:7}      EDI{grid}\n", "EDINBURGH AIRPORT BUS/TRAM")
+        };
+        let input = [
+            row("AIRPORT", "13160E66740"),
+            row("BAD", "xxxxx 66740"),
+            row("ZERO", "10000 60000"),
+            row("OUTSIDE", "19999 69999"),
+        ].concat();
+        let mut stations = HashMap::new();
+        let osm = HashMap::from([("EDI".to_string(), (48.96, 4.35))]);
+        parse_msn(&mut input.as_bytes(), &mut stations, &osm).unwrap();
+        assert_eq!(stations.len(), 1);
+        let airport = &stations["AIRPORT"];
+        assert!((airport.lat - 55.95).abs() < 0.02);
+        assert!((airport.lon + 3.35).abs() < 0.02);
+
+        let osm = HashMap::from([("EDI".to_string(), (55.95, -3.36))]);
+        parse_msn(&mut input.as_bytes(), &mut stations, &osm).unwrap();
+        assert_eq!(stations["AIRPORT"].lon, -3.36);
+    }
+
+    #[test]
+    fn cif_modes_share_origin_without_sharing_routes() {
+        let mut stations = HashMap::new();
+        for (id, name) in [("HAYMRKT", "HAYMARKET"), ("AIRPORT", "EDINBURGH AIRPORT BUS/TRAM")] {
+            stations.insert(id.to_string(), ParsedStation {
+                tiploc: id.to_string(),
+                name: name.to_string(),
+                lat: 55.95,
+                lon: -3.3,
+            });
+        }
+
+        let mut input = String::new();
+        for (i, code) in ["B  ", "5  ", "PBR", "PBS", "S  ", "4  ", "PSS", "PXX", "PXX"]
+            .iter().enumerate()
+        {
+            let origin = if i == 8 { "MISSING" } else { "HAYMRKT" };
+            input.push_str(&format!(
+                "BSNW0000{i}2612142612201111111 {code}0B00\nBX         SR\nLO{origin} 1934 1934\nLTAIRPORT 1950 1950\n"
+            ));
+        }
+        let mut routes = HashMap::new();
+        let mut trips = Writer::from_writer(Vec::new());
+        let mut times = Writer::from_writer(Vec::new());
+        let mut calendars = Writer::from_writer(Vec::new());
+        parse_mca(
+            &mut input.as_bytes(),
+            &mut trips,
+            &mut times,
+            &mut calendars,
+            &mut Writer::from_writer(Vec::new()),
+            &stations,
+            &mut HashSet::new(),
+            &mut routes,
+            &HashMap::new(),
+        ).unwrap();
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes["SR_HAYMARKET_BUS"].route_type, 3);
+        assert_eq!(routes["SR_HAYMARKET_FERRY"].route_type, 4);
+        assert_eq!(routes["SR_HAYMARKET"].route_type, 2);
+        let csv = String::from_utf8(trips.into_inner().unwrap()).unwrap();
+        assert_eq!(csv.matches("SR_HAYMARKET_BUS").count(), 4);
+        assert_eq!(csv.matches("SR_HAYMARKET_FERRY").count(), 3);
+        assert_eq!(csv.lines().count(), 9);
+        assert_eq!(String::from_utf8(times.into_inner().unwrap()).unwrap().lines().count(), 17);
+        assert_eq!(String::from_utf8(calendars.into_inner().unwrap()).unwrap().lines().count(), 9);
+    }
 
     fn make_stop(sequence: u32, arrival: &str, departure: &str) -> StopTime {
         StopTime {
