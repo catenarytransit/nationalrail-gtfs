@@ -838,10 +838,12 @@ mod tests {
         let row = |id: &str, grid: &str| {
             format!("A    {:31}{id:7}      EDI{grid}\n", "EDINBURGH AIRPORT BUS/TRAM")
         };
-        let input = row("AIRPORT", "13160E66740")
-            + &row("BAD", "xxxxx 66740")
-            + &row("ZERO", "10000 60000")
-            + &row("OUTSIDE", "19999 69999");
+        let input = [
+            row("AIRPORT", "13160E66740"),
+            row("BAD", "xxxxx 66740"),
+            row("ZERO", "10000 60000"),
+            row("OUTSIDE", "19999 69999"),
+        ].concat();
         let mut stations = HashMap::new();
         let osm = HashMap::from([("EDI".to_string(), (48.96, 4.35))]);
         parse_msn(&mut input.as_bytes(), &mut stations, &osm).unwrap();
