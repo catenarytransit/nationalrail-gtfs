@@ -152,9 +152,71 @@ impl Window {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stp { Permanent, New, Overlay, Cancelled }
+
+impl Stp {
+    fn from_bs(line: &str) -> Result<Self> {
+        match line.get(79..80).unwrap_or("P") {
+            "P" | " " => Ok(Self::Permanent),
+            "N" => Ok(Self::New),
+            "O" => Ok(Self::Overlay),
+            "C" => Ok(Self::Cancelled),
+            other => anyhow::bail!("unknown CIF STP indicator {other}"),
+        }
+    }
+}
+
+impl Window {
+    fn from_bs(line: &str) -> Result<Self> {
+        Ok(Self {
+            start: cif_date(line.get(9..15).unwrap_or(""))?,
+            end: cif_date(line.get(15..21).unwrap_or(""))?,
+            days: line.get(21..28).unwrap_or("").as_bytes().try_into()?,
+        })
+    }
+
+    fn contains(self, date: Date) -> bool {
+        date >= self.start && date <= self.end &&
+            self.days[date.weekday().number_days_from_monday() as usize] == b'1'
+    }
+}
+
+// Index only short-term overrides, not expanded daily trips. Pre-scan every MCA
+// member before writing anything so cancellation and overlay record order is immaterial.
+#[derive(Default)]
+struct Overrides(HashMap<String, Vec<(Stp, Window)>>);
+
+impl Overrides {
+    fn scan(&mut self, reader: impl Read) -> Result<()> {
+        for line in BufReader::new(reader).lines() {
+            let line = line?;
+            if !line.starts_with("BS") { continue; }
+            let stp = Stp::from_bs(&line)?;
+            if matches!(stp, Stp::Overlay | Stp::Cancelled) {
+                let uid = line.get(3..9).context("missing CIF UID")?;
+                self.0.entry(uid.to_owned()).or_default()
+                    .push((stp, Window::from_bs(&line)?));
+            }
+        }
+        Ok(())
+    }
+
+    fn runs(&self, uid: &str, stp: Stp, date: Date) -> bool {
+        stp != Stp::Cancelled && !self.0.get(uid).is_some_and(|windows|
+            windows.iter().any(|&(other, window)| {
+                let suppresses = matches!((stp, other),
+                    (Stp::Permanent, Stp::Overlay | Stp::Cancelled) |
+                    (Stp::Overlay, Stp::Cancelled));
+                suppresses && window.contains(date)
+            }))
+    }
+}
+
 struct Schedule {
     trip: Trip,
-    windows: Vec<Window>,
+    uid: String,
+    windows: Vec<(Stp, Window)>,
 }
 
 #[derive(Default)]
@@ -163,10 +225,14 @@ struct Schedules {
     index: HashMap<Vec<u8>, usize>,
     rows: Vec<Schedule>,
     ids: HashSet<String>,
+    overrides: Overrides,
 }
 
 impl Schedules {
     fn register(&mut self, trip: &TripState, route: &str) -> Result<Option<String>> {
+        if !trip.calendar.dates().any(|date| self.overrides.runs(&trip.uid, trip.stp, date)) {
+            return Ok(None);
+        }
         // Stop IDs and normalized times are in sequence order. No service dates
         // or STP indicators participate in the passenger-visible schedule.
         let mut key = serde_json::to_vec(&(
@@ -181,7 +247,7 @@ impl Schedules {
             key.extend_from_slice(stop.departure_time.as_bytes());
         }
         if let Some(&idx) = self.index.get(&key) {
-            self.rows[idx].windows.push(trip.calendar);
+            self.rows[idx].windows.push((trip.stp, trip.calendar));
             return Ok(None);
         }
 
@@ -199,7 +265,8 @@ impl Schedules {
                 trip_headsign: trip.dest_name.clone(),
                 trip_short_name: trip.train_identity.clone(),
             },
-            windows: vec![trip.calendar],
+            uid: trip.uid.clone(),
+            windows: vec![(trip.stp, trip.calendar)],
         });
         Ok(Some(id))
     }
@@ -230,9 +297,14 @@ impl Schedules {
         let mut services = HashMap::<Vec<Date>, usize>::new();
         for mut row in self.rows {
             // Expand only one schedule at a time, including overlapping windows.
-            let mut dates: Vec<_> = row.windows.into_iter().flat_map(Window::dates).collect();
+            let mut dates: Vec<_> = row.windows.into_iter().flat_map(|(stp, window)| {
+                let uid = &row.uid;
+                let overrides = &self.overrides;
+                window.dates().filter(move |&date| overrides.runs(uid, stp, date))
+            }).collect();
             dates.sort_unstable();
             dates.dedup();
+            anyhow::ensure!(!dates.is_empty(), "schedule emitted without operating dates");
             let next_id = services.len() + 1;
             let stored = match services.entry(dates) {
                 std::collections::hash_map::Entry::Occupied(existing) => {
@@ -295,6 +367,7 @@ impl Schedules {
 
 struct TripState {
     mode: Mode,
+    stp: Stp,
     calendar: Window,
     uid: String,
     atoc_code: String,
@@ -421,6 +494,14 @@ fn main() -> Result<()> {
 
     let mut schedules = Schedules::default();
     let mut exceptions = Writer::from_path(format!("{}/calendar_dates.txt", output_dir))?;
+    // Pre-scan all files before writing stop_times, including cancellations
+    // that have no location records or that appear in a different MCA member.
+    for i in 0..tt_archive.len() {
+        let mut file = tt_archive.by_index(i)?;
+        if file.name().ends_with(".MCA") {
+            schedules.overrides.scan(&mut file)?;
+        }
+    }
     // 4b. Process Timetable (MCA)
     for i in 0..tt_archive.len() {
         let mut file = tt_archive.by_index(i)?;
@@ -568,7 +649,8 @@ fn parse_mca<R: Read, W: std::io::Write>(
     let mut counts = [0usize; 5];
     let mut skipped = 0;
 
-    for line in buf_reader.lines().flatten() {
+    for line in buf_reader.lines() {
+        let line = line?;
         if line.len() < 2 {
             continue;
         }
@@ -577,28 +659,20 @@ fn parse_mca<R: Read, W: std::io::Write>(
         match record_type {
             "BS" => {
                 let uid = line.get(3..9).unwrap_or("").to_string();
-                let d_start = line.get(9..15).unwrap_or("");
-                let d_end = line.get(15..21).unwrap_or("");
-                let days = line.get(21..28).unwrap_or("0000000");
                 let train_id = line.get(32..36).unwrap_or("").trim().to_string();
-                let stp = line.get(79..80).unwrap_or("P");
-
-                if stp == "C" {
+                let stp = Stp::from_bs(&line)?;
+                if stp == Stp::Cancelled {
                     current_trip = None;
                     continue;
                 }
-
-                let calendar = Window {
-                    start: cif_date(d_start)?,
-                    end: cif_date(d_end)?,
-                    days: days.as_bytes().try_into()?,
-                };
+                let calendar = Window::from_bs(&line)?;
                 if calendar.dates().next().is_none() {
                     current_trip = None;
                     continue;
                 }
                 current_trip = Some(TripState {
                     mode: Mode::from_bs(&line),
+                    stp,
                     calendar,
                     uid,
                     atoc_code: "NR".to_string(),
@@ -1124,6 +1198,62 @@ mod tests {
         assert_eq!(exceptions.lines().count(), 3);
         assert!(exceptions.contains("1,20261222,1"));
         assert!(exceptions.contains("1,20261228,2"));
+    }
+
+    #[test]
+    fn cif_overrides_and_cancellations_apply_across_files_before_deduplication() {
+        fn bs(uid: &str, start: &str, end: &str, days: &str, stp: char) -> String {
+            let mut line = format!("BSN{uid}{start}{end}{days} PXX1A23");
+            while line.len() < 79 { line.push(' '); }
+            line.push(stp);
+            line.push('\n');
+            line
+        }
+        let permanent = bs("A12345", "261224", "261228", "1111111", 'P');
+        let overlay = bs("A12345", "261225", "261227", "1111111", 'O');
+        let cancel = bs("A12345", "261225", "261227", "0000100", 'C');
+        let mut overrides = Overrides::default();
+        // Deliberately scan in reverse precedence and separate files.
+        overrides.scan(cancel.as_bytes()).unwrap();
+        overrides.scan(permanent.as_bytes()).unwrap();
+        overrides.scan(overlay.as_bytes()).unwrap();
+        let date = |s| cif_date(s).unwrap();
+        assert!(overrides.runs("A12345", Stp::Permanent, date("261224")));
+        assert!(!overrides.runs("A12345", Stp::Permanent, date("261225")));
+        assert!(!overrides.runs("A12345", Stp::Overlay, date("261225")));
+        assert!(!overrides.runs("A12345", Stp::Permanent, date("261226")));
+        assert!(overrides.runs("A12345", Stp::Overlay, date("261226")));
+        assert!(overrides.runs("A12345", Stp::Permanent, date("261228")));
+        assert!(overrides.runs("B12345", Stp::Permanent, date("261225")));
+        assert!(overrides.runs("A12345", Stp::New, date("261225")));
+
+        let mut stations = HashMap::new();
+        for id in ["ORIGIN", "DEST"] {
+            stations.insert(id.to_string(), ParsedStation {
+                tiploc: id.to_string(), name: id.to_string(), lat: 55.0, lon: -3.0,
+            });
+        }
+        let mut schedules = Schedules { overrides, ..Default::default() };
+        let mut times = Writer::from_writer(Vec::new());
+        let mut routes = HashMap::new();
+        let mut agencies = HashSet::new();
+        for (header, arrival) in [(permanent, "0010"), (overlay, "0011"), (cancel, "0012")] {
+            let input = format!("{header}LOORIGIN  2350 2350\nLTDEST    {arrival} {arrival}\n");
+            parse_mca(&mut input.as_bytes(), &mut times, &mut schedules,
+                &mut Writer::from_writer(Vec::new()), &stations, &mut agencies,
+                &mut routes, &HashMap::new()).unwrap();
+        }
+        let mut trips = Writer::from_writer(Vec::new());
+        let mut calendars = Writer::from_writer(Vec::new());
+        let mut exceptions = Writer::from_writer(Vec::new());
+        schedules.write(&mut trips, &mut calendars, &mut exceptions).unwrap();
+        let csv = |w: Writer<Vec<u8>>| String::from_utf8(w.into_inner().unwrap()).unwrap();
+        assert_eq!(csv(trips).lines().count(), 3);
+        assert_eq!(csv(times).lines().count(), 5);
+        let cal = csv(calendars);
+        assert!(cal.contains("1,1,0,0,1,0,0,0,20261224,20261228"));
+        assert!(cal.contains("2,0,0,0,0,0,1,1,20261226,20261227"));
+        assert_eq!(csv(exceptions).lines().count(), 1);
     }
 
     #[test]
